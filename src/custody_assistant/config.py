@@ -45,7 +45,7 @@ class Settings:
     llm_allowed_hosts: tuple[str, ...] = field(default_factory=tuple)
     # A cold local model can take over a minute to answer its first request; the default suits a warm one.
     llm_timeout_seconds: float = 8.0
-    # Only matters when an LLM is configured; without one every mode behaves as "builtin".
+    # In llm_only, a model is authoritative; without one the turn is clarified.
     intent_mode: str = "llm_only"
     # repr=False keeps the key out of accidental log/debug output.
     llm_api_key: str = field(default="", repr=False)
