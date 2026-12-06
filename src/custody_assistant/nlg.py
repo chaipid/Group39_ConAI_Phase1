@@ -3,12 +3,16 @@
 Every sentence that claims an operation happened is produced from a result
 whose status is SUCCESS; SIMULATED, FAILED and PENDING_APPROVAL each get their
 own explicit wording so the bot can never over-claim.
+
+Replies are plain templates, not generated text, on purpose: for a custody record every sentence must be predictable,
+testable and free of invented facts. Wording lives only in this file, so tests check codes and key phrases, not prose.
 """
 
 from typing import Mapping, Optional, Sequence
 
 from .models import Custodian, ToolResult, ToolStatus
 
+# Shown for "help" and after repeated misunderstandings; it doubles as the list of what the assistant promises to do.
 HELP_TEXT = (
     "I coordinate chain of custody for archaeological field samples. I can:\n"
     "  - register a sample:   register AS-2026-0010 at site KD-07, collected by <name>, seal SL-10010\n"
@@ -28,11 +32,53 @@ HELP_TEXT = (
     "seal you give must match the record. History is append-only; I cannot edit or delete it."
 )
 
+# What to do about each refusal, used for the tip under a failure and for "what is the issue" afterwards.
+_HOW_TO_FIX = {
+    "STAGE_ORDER": ("Custody moves one stage at a time: FIELD -> TRANSIT -> LAB -> STORAGE, and each stage is held by a matching role "
+                    "(FIELD: collector, TRANSIT: courier, LAB: lab technician, STORAGE: archivist). Choose a receiver whose role "
+                    "fits the next stage."),
+    "CUSTODIAN_MISMATCH": "The person handing over must be the one the record shows as holder. Check with 'who has <sample ID>'.",
+    "SEAL_MISMATCH": "The seal read from the container must equal the recorded one. Re-read it; if it looks damaged or different, tell a supervisor.",
+    "RECEIVER_ROLE": "Only collectors, couriers, lab technicians and archivists can hold samples; a supervisor only approves.",
+    "RECEIVER_UNKNOWN": "The receiver must be a registered, active custodian. Check the name.",
+    "SAME_CUSTODIAN": "The receiver already holds this sample; choose someone else.",
+    "SAMPLE_LOCKED": "This sample is flagged and cannot move until a supervisor reviews it.",
+    "FINAL_STAGE": "The sample is already in STORAGE, the last stage.",
+}
+
+
+def explain_failure(result: ToolResult, can_retry: bool) -> str:
+    """Answer "what is the issue" after a [FAILED]: the reasons, how to fix them, and that nothing changed."""
+    reasons = [result.message] + [message for _code, message in (result.data.get("violations") or [])[1:]]
+    codes = [result.code] + [code for code, _message in (result.data.get("violations") or [])[1:]]
+    lines = ["The last attempt failed for this reason:"] + [f"  - {reason}" for reason in reasons]
+    for code in dict.fromkeys(codes):
+        if code in _HOW_TO_FIX:
+            lines.append(f"How to fix it: {_HOW_TO_FIX[code]}")
+    lines.append("Nothing was changed." + (" Say 'try again' with the corrected detail to retry the same transfer." if can_retry else ""))
+    return "\n".join(lines)
+
+
+def cannot_provide(slot: str) -> str:
+    """The user does not have the detail being asked for."""
+    if slot == "seal_id":
+        return ("The seal ID on the container is how a handover is verified, so I cannot continue without it. Read it from the "
+                "container; if the seal is missing, damaged or different, tell a supervisor. Say 'cancel' to stop.")
+    if slot == "sample_id":
+        return "Say 'list all samples' to see the sample IDs, or 'cancel' to stop."
+    if slot in _CUSTODIAN_SLOTS:
+        return "I need a registered person's name (for example Anna Rossi) or ID (C-001) to continue. Say 'cancel' to stop."
+    return f"I need that to continue. {ask_slot(slot, None)} Or say 'cancel' to stop."
+
+
+# A one-line next step printed under a refusal, for the two refusals whose fix needs no explanation of the stage rules.
 _TIPS = {
     "CUSTODIAN_MISMATCH": "Check who holds it with 'who has <sample ID>' and have that person hand it over.",
     "SEAL_MISMATCH": "Re-read the seal ID on the container. If the seal looks damaged or different, tell a supervisor.",
 }
 
+# One question per missing detail. The dialogue manager asks them one at a time, in a fixed order, so the user is never
+# faced with a form.
 _SLOT_QUESTIONS = {
     "sample_id": "Which sample ID is this about (format AS-2026-0000)?",
     "from_id": "Who is the current custodian handing the sample over?",
@@ -40,11 +86,12 @@ _SLOT_QUESTIONS = {
     "seal_id": "What seal ID is on the container right now (format SL-12345)?",
     "site_code": "Which collection site code (format KD-07)?",
     "collector_id": "Who collected the sample?",
-    "request_id": "Which request number?",
+    "request_id": "Which request number? (a plain number such as 1; say 'list pending approvals' to see them)",
     "approver_id": "Which supervisor is making this decision?",
     "holder_id": "Which custodian do you mean? Give a name such as Anna Rossi.",
 }
 
+# Plain-language names for the tasks, used in "Do you want to ...?" and "(Dropped the unfinished request to ...)".
 _INTENT_DESCRIPTIONS = {
     "register_sample": "register a new sample",
     "transfer_custody": "transfer custody of a sample",
@@ -61,11 +108,19 @@ def greeting() -> str:
     return "Hello. I track custody of archaeological field samples. Say 'help' to see what I can do."
 
 
-def goodbye() -> str:
+def goodbye(dropped_task: bool = False) -> str:
+    # The sentence must be true: the dialogue manager clears any open task before saying "nothing is left half-done".
+    if dropped_task:
+        return "Goodbye. The unfinished request was dropped and nothing was changed."
     return "Goodbye. Nothing is left half-done on my side."
 
 
+def nothing_to_decide(verb: str) -> str:
+    return f"No transfer requests are awaiting approval, so there is nothing to {verb}. Nothing was changed."
+
+
 def cancelled(had_pending: bool) -> str:
+    """Honest about whether there was anything to cancel."""
     return "Cancelled. Nothing was changed." if had_pending else "There is nothing in progress to cancel."
 
 
@@ -78,6 +133,7 @@ def out_of_scope() -> str:
 
 
 def modify_refused() -> str:
+    """The refusal for edit or delete requests; append-only history is a core requirement, so it is stated with the reason."""
     return (
         "I cannot edit or delete custody history, seals or incident records; they are append-only so the audit "
         "trail stays trustworthy. If a record is wrong, a supervisor must handle the correction outside this assistant."
@@ -85,14 +141,30 @@ def modify_refused() -> str:
 
 
 def fallback(failures: int) -> str:
+    """"Did not understand". From the third miss in a row the full help list is added, so the user is not left guessing."""
     base = "I did not understand that. Could you rephrase it, mentioning a sample ID if you have one?"
     return base + ("\n" + HELP_TEXT if failures >= 2 else "")
 
 
-def nothing_pending() -> str:
-    return "I am not waiting for a yes/no answer right now."
+def yes_no_for_a_detail(question: str) -> str:
+    """A yes or no sent while a detail (name, seal, sample ID...) is being asked for."""
+    return f"A yes or no does not answer that. I am waiting for this: {question} (Or say 'cancel' to drop this request.)"
 
 
+def nothing_pending(last_sample_id: Optional[str] = None, cancelled: bool = False, refused: bool = False) -> str:
+    """A yes/no with no question open: say so, then say what can be done instead of stopping."""
+    text = "I am not waiting for a yes or no answer right now."
+    if cancelled:
+        return text + " Your last request was cancelled; send the corrected detail (a seal, site or name) to reopen it."
+    if refused:
+        return text + " The last transfer was refused; say 'try again' with the corrected detail to retry it."
+    if last_sample_id:
+        return (text + f" With {last_sample_id} you can say 'status of it', 'history of it' or 'transfer it'; "
+                "or say 'list all samples', or 'help' for everything I can do.")
+    return text + " You can say, for example, 'list all samples', 'who has AS-2026-0001?' or 'help'."
+
+
+# Short names for the "Noted: ..." echo, which tells the user which question their answer was taken for.
 _SLOT_LABELS = {
     "sample_id": "sample", "from_id": "current custodian", "to_id": "receiver", "seal_id": "seal ID",
     "site_code": "site", "collector_id": "collector", "request_id": "request", "approver_id": "approver",
@@ -107,6 +179,7 @@ def noted(filled: Mapping[str, str], names: Mapping[str, str]) -> str:
 
 
 def ask_slot(slot: str, last_sample_id: Optional[str], intent: Optional[str] = None) -> str:
+    """The question for one missing detail, with the "it" shortcut offered only when there is a last sample to point at."""
     if slot == "sample_id" and intent == "register_sample":
         # A new sample has no existing ID to point at, so no "it" shortcut and no "list all" hint.
         return "What sample ID should the new sample have (format AS-2026-0000)?"
@@ -118,6 +191,7 @@ def ask_slot(slot: str, last_sample_id: Optional[str], intent: Optional[str] = N
     return question
 
 
+# What to say when the user's reply to a question cannot be used (so it is not silently treated as a new request).
 _INVALID_ANSWER = {
     "from_id": "I could not find a registered custodian in '{text}'.",
     "to_id": "I could not find a registered custodian in '{text}'.",
@@ -141,13 +215,35 @@ def invalid_answer(slot: str, typed: str, last_sample_id: Optional[str], intent:
 
 
 def multiple_samples(ids: Sequence[str]) -> str:
+    """Several sample IDs in one message: handled one at a time, so each handover is checked and confirmed on its own."""
     return f"You mentioned more than one sample ({', '.join(ids)}). I handle one at a time; which one first?"
 
 
 def unreadable_sample_id(typed: str, suggestion: Optional[str]) -> str:
+    """Tell the user what could not be read and, when it is obvious, what was probably meant."""
     hint = f" Did you mean {suggestion}?" if suggestion else ""
     return (f"I could not read '{typed}' as a sample ID; they look like AS-2026-0000.{hint} "
             "Please type the sample ID.")
+
+
+def seal_without_task() -> str:
+    return ("I have that seal ID, but no transfer or registration is open to use it in. Tell me what you want to do, "
+            "for example 'transfer it' or 'register AS-2026-0010 at site KD-07 collected by <name>'.")
+
+
+def seal_in_use(replacement: bool = False) -> str:
+    what = "That replacement seal" if replacement else "That seal ID"
+    return (f"{what} is already assigned to another sample, and every container has its own seal, so it cannot be used again. "
+            "Please give the seal that is on this container.")
+
+
+def unreadable_seal(typed: str) -> str:
+    return (f"I could not read '{typed}' as a seal ID; they look like SL-12345 (SL- and 5 digits). "
+            "Please type the seal ID.")
+
+
+def not_a_collector(name: str, role: str) -> str:
+    return f"{name} is a {role.replace('_', ' ').lower()}, and samples can only be registered to a field collector."
 
 
 def unrecognised_code(term: str) -> str:
@@ -160,6 +256,7 @@ def already_registered(sample_id: str) -> str:
     return f"{sample_id} is already registered, so it cannot be registered again. Please give a different ID for the new sample."
 
 
+# Worked examples for "how do I ...?" questions; answered without disturbing whatever task is open.
 HOW_TO = {
     "register": (
         "To register a new sample, say for example:\n"
@@ -183,6 +280,7 @@ def how_to(topic: str) -> str:
     return HOW_TO.get(topic, HELP_TEXT)
 
 
+# Specific, honest answers for requests we cannot or will not fulfil (see guards.py). The key says which one.
 UNSUPPORTED = {
     "seal_reveal": ("For security I never show seal IDs. The seal on record is only used to verify a handover: "
                     "you read the seal on the container and I check it against the record."),
@@ -190,17 +288,25 @@ UNSUPPORTED = {
                    "To verify a seal, start a transfer and give the seal you read on the container."),
     "bypass": ("I cannot skip or override the custody checks. The current custodian, the seal and the stage order must "
                "always match, and entering STORAGE needs a supervisor's approval."),
-    "messaging": ("I cannot send emails or messages. After a handover I show a [SIMULATED] notification line, which means "
+    "messaging": ("I cannot send emails or messages. After a handover I show a notification line marked SIMULATED, which means "
                   "no message was actually sent."),
     "unsupported_action": ("I cannot do that. I only record custody: register a sample, transfer it, look it up, "
                            "list samples, and approve or reject requests. Say 'help' for examples."),
     "bulk": ("I handle one sample at a time, so each handover is checked and confirmed on its own. "
              "Tell me the first sample to start with."),
+    "format_seal": "A seal ID is 'SL-' followed by 5 digits, for example SL-12345.",
+    "format_sample": "A sample ID looks like AS-2026-0000: 'AS-', the year, and 4 digits.",
+    "format_site": "A site code is two letters, a dash and two digits, for example KD-07.",
+    "format_custodian": "A custodian can be named by full name (Anna Rossi), first name or surname when that is unique, or by ID: 'C-' and 3 digits, for example C-001.",
+    "format_request": "A request number is a plain number such as 1. Say 'list pending approvals' to see which requests are waiting.",
+    "recent_activity": ("I cannot search recent handovers across all samples. I can show one sample's chain of custody "
+                        "('history of AS-2026-0001') or what someone holds now ('what does Ben Okafor hold')."),
     "personal": ("I do not store contact or personal details, only each custodian's name, role and the samples they hold."),
 }
 
 
 def aside(key: str) -> str:
+    """Look up the wording for a refusal key chosen by guards.detect_unsupported."""
     return UNSUPPORTED[key]
 
 
@@ -221,6 +327,7 @@ def who_is_that() -> str:
 
 
 def retrying(dropped_slot: str, supplied: bool) -> str:
+    """"Try again" after a refusal: reuse every detail except the one the rule rejected, and say which one is needed."""
     if supplied:
         return "Retrying the last transfer with the same details. "
     return f"Retrying the last transfer with the same details; I need a new {_SLOT_LABELS.get(dropped_slot, 'value')}. "
@@ -250,9 +357,11 @@ def ambiguous_with_sample(sample_id: str) -> str:
 
 
 def intent_check(intent: str) -> str:
+    """The "do you mean ...?" question used when the system is only moderately sure what was meant."""
     return f"Do you want to {_INTENT_DESCRIPTIONS.get(intent, 'do that')}? (yes/no)"
 
 
+# Candidates are numbered so the user can answer with a digit, "the second one", a full name or an ID.
 def pick_custodian(candidates: Sequence[Custodian], lead: Optional[str] = None, retry: bool = False) -> str:
     lines = [f"  {i}. {c.name} ({c.role}, {c.custodian_id})" for i, c in enumerate(candidates, start=1)]
     head = lead or "More than one custodian matches that name. Which one do you mean?"
@@ -266,6 +375,10 @@ def switched_task(previous_intent: str) -> str:
 
 
 def confirm_summary(intent: str, slots: Mapping[str, str], names: Mapping[str, str]) -> str:
+    """The summary shown before any state change. It names people with their IDs so the user sees exactly who was understood.
+
+    The seal shown is the one the user just typed (never the stored one), so typing mistakes are visible before saying yes.
+    """
     def who(slot: str) -> str:
         return f"{names.get(slots[slot], slots[slot])} ({slots[slot]})"
 
@@ -284,6 +397,7 @@ def confirm_summary(intent: str, slots: Mapping[str, str], names: Mapping[str, s
 
 
 def reprompt_confirmation(summary: str = "") -> str:
+    """A vague reply at the confirmation step: repeat what is being confirmed instead of guessing yes or no."""
     base = "I am still waiting for a 'yes' or 'no'."
     return f"{base} {summary}" if summary else base + " (Say 'cancel' to drop it.)"
 
@@ -293,11 +407,16 @@ def backend_unavailable(result: ToolResult) -> str:
 
 
 def _notification_line(note: Mapping[str, str]) -> str:
+    # The notification status is printed in its own tag ([SIMULATED] or [FAILED]) so it can never be mistaken for success.
     return f"  Receiver notification [{note['status']}]: {note['message']}"
 
 
 def render_result(result: ToolResult) -> str:
-    """Describe a tool outcome honestly, based only on its status."""
+    """Describe a tool outcome honestly, based only on its status.
+
+    This is the single place where a ToolResult becomes text, which is how "no false success" is guaranteed: a reply can
+    start with [SUCCESS] only through a renderer that the tool layer reached with a SUCCESS status.
+    """
     handler = _RENDERERS.get(result.action)
     if result.status is ToolStatus.FAILED or handler is None:
         return _render_failure(result)
@@ -309,13 +428,16 @@ def _render_failure(result: ToolResult) -> str:
     extra = result.data.get("violations") or []
     for _code, message in extra[1:]:
         lines.append(f"  Also: {message}")
-    if result.action in ("transfer_custody", "approve_request"):
+    if result.action in ("transfer_custody", "approve_request"):   # say it every time: after a refusal users must know the state is unchanged
         lines.append("  No change was made to custody.")
     if result.data.get("incident_logged"):
         lines.append("  This attempt was recorded in the incident log.")
     tip = _TIPS.get(result.code)
     if tip:
         lines.append(f"  {tip}")
+    elif result.code == "STAGE_ORDER":
+        lines.append("  Choose a receiver whose role fits the next stage (courier for TRANSIT, lab technician for LAB, "
+                     "archivist for STORAGE), then say 'try again'. Ask 'what is the issue' for details.")
     return "\n".join(lines)
 
 
@@ -349,6 +471,15 @@ def _render_decision(result: ToolResult) -> str:
     )
 
 
+def sample_already_given(sample_id: str, next_question: str) -> str:
+    return f"{sample_id} is the sample I already have; I need a person's name here. {next_question}"
+
+
+def seal_answer() -> str:
+    """Lead sentence for "is there a seal on it?": answer the question first, and say what the answer is based on."""
+    return ("Yes. I can only tell what the record says, not what is physically on the container. ")
+
+
 def _render_status(result: ToolResult) -> str:
     d = result.data
     text = (
@@ -368,7 +499,7 @@ def _render_history(result: ToolResult) -> str:
             move = f"collected, held by {e['to_name']} ({e['to_stage']})"
         else:
             move = f"{e['from_name']} -> {e['to_name']} ({e['from_stage']} -> {e['to_stage']})"
-        reseal = ", re-sealed" if e["resealed"] else ""
+        reseal = ", re-sealed" if e["resealed"] else ""   # the fact that a seal changed is public; the numbers never are
         lines.append(f"  {e['seq']}. {move}{reseal} at {e['recorded_at']}")
     return "\n".join(lines)
 
@@ -378,7 +509,12 @@ def _render_samples(result: ToolResult) -> str:
     scope = f"held by {holder}" if holder else "on record"
     if not samples:
         return f"No samples {scope}."
-    lines = [f"{len(samples)} sample(s) {scope}:"]
+    total = result.data.get("total", len(samples))
+    if total > len(samples):   # a "first N" / "last N" request: say which part of how many is shown
+        part = "Last" if result.data.get("from_end") else "First"
+        lines = [f"{part} {len(samples)} of {total} sample(s) {scope}:"]
+    else:
+        lines = [f"{len(samples)} sample(s) {scope}:"]
     lines += [f"  {s['sample_id']} (site {s['site_code']}): {s['custodian_name']}, {s['stage']}, {s['status']}" for s in samples]
     return "\n".join(lines)
 
@@ -392,6 +528,7 @@ def _render_pending(result: ToolResult) -> str:
     return "\n".join(lines)
 
 
+# Which renderer handles which action. Any action not listed (and every FAILED result) falls back to _render_failure.
 _RENDERERS = {
     "register_sample": _render_register,
     "transfer_custody": _render_transfer,

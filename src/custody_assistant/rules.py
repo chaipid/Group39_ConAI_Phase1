@@ -19,6 +19,8 @@ def check_transfer(
     receiver: Optional[Custodian],
 ) -> list[Violation]:
     """Return every rule the proposed transfer breaks (empty list means allowed)."""
+    # All rules are collected, not just the first failure: the user sees every reason at once, and the incident log records
+    # the full picture of a suspicious attempt (for example a wrong seal and a wrong stage together).
     violations: list[Violation] = []
 
     if sample.status != SAMPLE_STATUS_ACTIVE:
@@ -27,12 +29,14 @@ def check_transfer(
             f"{sample.sample_id} is flagged {sample.status} and cannot be transferred until reviewed.",
         ))
 
+    # The giver must be who the record says holds the sample: this is the "named custodian does not match" requirement.
     if claimed_from_id != sample.current_custodian_id:
         violations.append(Violation(
             "CUSTODIAN_MISMATCH",
             f"The named custodian does not match the current custodian on record for {sample.sample_id}.",
         ))
 
+    # The seal read off the container must equal the recorded one. The message never repeats the recorded seal.
     if presented_seal_id != sample.seal_id:
         violations.append(Violation(
             "SEAL_MISMATCH",
@@ -41,11 +45,12 @@ def check_transfer(
 
     if receiver is None or not receiver.active:
         violations.append(Violation("RECEIVER_UNKNOWN", "The receiving custodian is not an active registered custodian."))
-        return violations
+        return violations   # the remaining checks need a real receiver, so stop here
 
     if receiver.custodian_id == sample.current_custodian_id:
         violations.append(Violation("SAME_CUSTODIAN", "The receiver already holds this sample."))
 
+    # A role maps to the one stage it may hold (a supervisor maps to none: it approves but never holds samples).
     target_stage = ROLE_STAGE.get(receiver.role)
     if target_stage is None:
         violations.append(Violation(
@@ -56,6 +61,7 @@ def check_transfer(
 
 
 def _stage_order_violations(sample: Sample, target_stage: str) -> list[Violation]:
+    """Custody must advance exactly one stage (FIELD -> TRANSIT -> LAB -> STORAGE); skipping or going back is refused."""
     current = STAGES.index(sample.stage)
     if current == len(STAGES) - 1:
         return [Violation("FINAL_STAGE", f"{sample.sample_id} is already in {sample.stage}; there is no further custody stage.")]
@@ -70,4 +76,5 @@ def _stage_order_violations(sample: Sample, target_stage: str) -> list[Violation
 
 
 def requires_approval(target_stage: str) -> bool:
+    """Entering a controlled stage (STORAGE) waits for a supervisor instead of changing custody at once."""
     return target_stage in APPROVAL_REQUIRED_STAGES

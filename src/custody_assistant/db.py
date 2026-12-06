@@ -7,6 +7,7 @@ import sqlite3
 from pathlib import Path
 
 SCHEMA = """
+-- Each CHECK constraint repeats a rule the code also enforces, so the database refuses bad data even if a bug slips past.
 CREATE TABLE IF NOT EXISTS custodians (
     custodian_id TEXT PRIMARY KEY,
     name         TEXT NOT NULL UNIQUE,
@@ -17,7 +18,7 @@ CREATE TABLE IF NOT EXISTS custodians (
 CREATE TABLE IF NOT EXISTS samples (
     sample_id            TEXT PRIMARY KEY,
     site_code            TEXT NOT NULL,
-    seal_id              TEXT NOT NULL UNIQUE,
+    seal_id              TEXT NOT NULL UNIQUE,   -- unique: one seal belongs to exactly one sample
     current_custodian_id TEXT NOT NULL REFERENCES custodians(custodian_id),
     stage                TEXT NOT NULL CHECK (stage IN ('FIELD','TRANSIT','LAB','STORAGE')),
     status               TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','COMPROMISED')),
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS custody_events (
     UNIQUE (sample_id, seq)
 );
 
+-- A transfer into a controlled stage waits here for a supervisor; custody changes only when the request is approved.
 CREATE TABLE IF NOT EXISTS transfer_requests (
     request_id     INTEGER PRIMARY KEY AUTOINCREMENT,
     sample_id      TEXT NOT NULL REFERENCES samples(sample_id),
@@ -82,31 +84,39 @@ DEMO_SAMPLES = [
     ("AS-2026-0004", "KD-12", "SL-10004", ["C-002", "C-003", "C-004"]),
 ]
 
+# Seed data derives each holder's stage from their role (the same mapping as models.ROLE_STAGE).
 _STAGE_BY_ROLE = {"COLLECTOR": "FIELD", "COURIER": "TRANSIT", "LAB_TECH": "LAB", "ARCHIVIST": "STORAGE"}
 _SEED_TIMESTAMP = "2026-01-15T09:00:00+00:00"
 
 
 def connect(path: Path | str) -> sqlite3.Connection:
-    """Open a connection with FK enforcement; transactions are managed explicitly."""
+    """Open a connection with FK enforcement; transactions are managed explicitly.
+
+    isolation_level=None turns off Python's automatic transactions, so tools.py can start a BEGIN IMMEDIATE itself and
+    the whole check-then-write sequence of a transfer happens under one write lock.
+    """
     if str(path) != ":memory:":
         Path(path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=5.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA foreign_keys = ON")   # SQLite ignores foreign keys unless this is switched on for each connection
     return conn
 
 
 def init_schema(conn: sqlite3.Connection) -> None:
+    """Create the tables if they are missing; safe to run again."""
     conn.executescript(SCHEMA)
 
 
 def is_initialised(conn: sqlite3.Connection) -> bool:
+    """Used at start-up to give a clear "run with --seed" message when the database has no tables yet."""
     row = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'custodians'").fetchone()
     return row is not None
 
 
 def seed_demo_data(conn: sqlite3.Connection) -> None:
     """Insert the synthetic demo dataset. Safe to call on an already-seeded database."""
+    # INSERT OR IGNORE throughout makes seeding idempotent: running --seed twice never duplicates or overwrites data.
     role_of = {cid: role for cid, _name, role in DEMO_CUSTODIANS}
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -134,6 +144,6 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
                 )
                 previous = custodian
         conn.execute("COMMIT")
-    except sqlite3.Error:
+    except sqlite3.Error:   # all-or-nothing: a half-seeded database would be worse than none
         conn.execute("ROLLBACK")
         raise

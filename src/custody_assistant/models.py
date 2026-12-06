@@ -5,6 +5,7 @@ from enum import Enum
 from typing import Any, Optional
 
 
+# Plain data types only: no behaviour lives here, so every other module can import these without creating import cycles.
 class ToolStatus(str, Enum):
     """Outcome classes every backend action must report (assignment D4).
 
@@ -41,6 +42,7 @@ TASK_INTENTS = frozenset({
     "approve_request", "reject_request", "list_pending", "list_samples",
 })
 
+# A COMPROMISED sample is locked: the rules refuse to move it until a person reviews it.
 SAMPLE_STATUS_ACTIVE = "ACTIVE"
 SAMPLE_STATUS_COMPROMISED = "COMPROMISED"
 
@@ -64,6 +66,7 @@ class ToolResult:
         return self.status is ToolStatus.SUCCESS
 
 
+# The dataclasses below are frozen (immutable) so a value read from the database cannot be changed by accident later.
 @dataclass(frozen=True)
 class Custodian:
     custodian_id: str

@@ -23,9 +23,10 @@ from .logging_setup import get_logger
 
 _log = get_logger()
 
-_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
-_MAX_RESPONSE_BYTES = 64 * 1024
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}   # plain http is acceptable only for a model running on this same machine
+_MAX_RESPONSE_BYTES = 64 * 1024   # a label is a few characters; capping the read stops a misbehaving server from flooding memory
 
+# The network call is passed in as a function so tests can substitute a fake model and no test ever needs a real server.
 Transport = Callable[[str, dict, bytes, float], bytes]
 
 # What each label means. A bare label name is ambiguous to a small model ("history" appears in both
@@ -51,6 +52,7 @@ UNCLEAR = "unclear"  # lets the model abstain instead of being forced to pick an
 
 
 def build_system_prompt(allowed_intents: Sequence[str]) -> str:
+    """The instruction sent with every message: the allowed labels with their meanings, and a one-label-only reply rule."""
     lines = [f"- {label}: {INTENT_GUIDE.get(label, label)}" for label in allowed_intents]
     return (
         "You classify messages sent to an archaeological sample chain-of-custody assistant. "
@@ -69,6 +71,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _http_transport(url: str, headers: dict, body: bytes, timeout: float) -> bytes:
+    """The real HTTP call (standard library only, so no extra package is needed to talk to Ollama)."""
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
     opener = urllib.request.build_opener(_NoRedirect)
     try:
@@ -81,6 +84,7 @@ def _http_transport(url: str, headers: dict, body: bytes, timeout: float) -> byt
 
 def validate_endpoint(base_url: str, allowed_hosts: Sequence[str]) -> str:
     """Return the chat-completions URL, or raise ConfigError if the base URL is not allowed."""
+    # This is the guard that decides where the (masked) text may be sent, so it runs once at start-up and fails loudly.
     parsed = urllib.parse.urlparse(base_url)
     host = (parsed.hostname or "").lower()
     if parsed.scheme not in ("https", "http") or not host:
@@ -93,6 +97,8 @@ def validate_endpoint(base_url: str, allowed_hosts: Sequence[str]) -> str:
 
 
 class LLMFallback:
+    """Asks a language model for an intent label. It returns only a label or None; it never returns free text to the user."""
+
     def __init__(self, settings: Settings, transport: Optional[Transport] = None):
         self._url = validate_endpoint(settings.llm_base_url, settings.llm_allowed_hosts)
         self._model = settings.llm_model
@@ -102,27 +108,30 @@ class LLMFallback:
 
     def classify(self, masked_text: str, allowed_intents: Sequence[str]) -> Optional[str]:
         """Return one of ``allowed_intents`` (or "unclear") or None if the model fails or answers off-list."""
+        # "unclear" is always offered so the model can abstain instead of being forced to guess for gibberish.
         allowed_intents = tuple(allowed_intents) + ((UNCLEAR,) if UNCLEAR not in allowed_intents else ())
         body = json.dumps({
             "model": self._model,
-            "temperature": 0,
-            "max_tokens": 12,
+            "temperature": 0,    # same message, same label: deterministic behaviour is easier to test and to explain
+            "max_tokens": 12,    # a label is only a few tokens; a short cap also bounds how long a reply can take
             "messages": [
                 {"role": "system", "content": build_system_prompt(allowed_intents)},
                 {"role": "user", "content": masked_text},
             ],
         }).encode("utf-8")
         headers = {"Content-Type": "application/json"}
-        if self._api_key:
+        if self._api_key:   # only hosted services need a key; a local Ollama model works without one
             headers["Authorization"] = f"Bearer {self._api_key}"
         try:
             raw = self._transport(self._url, headers, body, self._timeout)
             content = json.loads(raw)["choices"][0]["message"]["content"]
+        # Every realistic failure (server down, timeout, bad JSON, unexpected shape) is logged by type only and becomes None,
+        # so the caller can ask the user to rephrase. The log never contains the message text or the model's reply.
         except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, IndexError, TypeError) as exc:
             _log.warning("llm fallback failed", extra={"source": "llm", "detail": type(exc).__name__})
             return None
-        label = re.sub(r"[^a-z_]", "", str(content).lower())
-        if label not in allowed_intents:
+        label = re.sub(r"[^a-z_]", "", str(content).lower())   # tolerate quotes, a full stop or a newline around the label
+        if label not in allowed_intents:   # anything outside the allowlist is discarded, whatever the model says
             _log.warning("llm fallback returned an unknown label", extra={"source": "llm", "detail": "off_list"})
             return None
         return label

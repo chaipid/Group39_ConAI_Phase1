@@ -20,6 +20,8 @@ SITE_CODE_RE = re.compile(rf"^{SITE_CODE_BODY}$")
 CUSTODIAN_ID_RE = re.compile(rf"^{CUSTODIAN_ID_BODY}$")
 
 
+# The is_* checks accept ``object`` and test the type first because they guard the tool layer, whose callers
+# (the dialogue manager, a test, or a future API) are not trusted to pass strings.
 def is_sample_id(value: object) -> bool:
     return isinstance(value, str) and SAMPLE_ID_RE.match(value) is not None
 

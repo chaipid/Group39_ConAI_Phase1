@@ -11,10 +11,10 @@ from pathlib import Path
 PACKAGE_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = PACKAGE_DIR.parent.parent
 
-MAX_INPUT_CHARS = 500
+MAX_INPUT_CHARS = 500   # longer messages are refused before parsing: a cheap guard against abuse and runaway input
 NOTIFY_MODES = ("simulate", "unavailable")
 INTENT_MODES = ("builtin", "hybrid", "llm_first", "llm_only")
-MIN_LLM_TIMEOUT, MAX_LLM_TIMEOUT = 1.0, 300.0
+MIN_LLM_TIMEOUT, MAX_LLM_TIMEOUT = 1.0, 300.0   # below 1 s no model could answer; above 5 min a hang would look like a freeze
 
 
 class ConfigError(ValueError):
@@ -29,9 +29,10 @@ def load_env_file(path: Path) -> None:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        if "=" not in line:
+        if "=" not in line:   # fail loudly with the line number rather than silently ignoring a typo in the settings file
             raise ConfigError(f"{path.name} line {line_no}: expected KEY=VALUE")
         key, _, value = line.partition("=")
+        # setdefault: a variable already set in the shell wins over the file, so a one-off override needs no file edit.
         os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 
@@ -52,11 +53,16 @@ class Settings:
 
     @property
     def llm_enabled(self) -> bool:
+        # A model counts as configured only when both the address and the model name are given.
         return bool(self.llm_base_url and self.llm_model)
 
 
 def load_settings(env_file: Path | None = None) -> Settings:
-    """Build Settings from the environment, validating values that would fail later."""
+    """Build Settings from the environment, validating values that would fail later.
+
+    Every setting has a default, so the program starts with no .env at all; a bad value stops it at start-up with a clear
+    message instead of failing in the middle of a conversation.
+    """
     load_env_file(env_file if env_file is not None else PROJECT_ROOT / ".env")
 
     notify_mode = os.environ.get("CUSTODY_NOTIFY_MODE", "simulate").strip().lower()
@@ -77,6 +83,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
     if not MIN_LLM_TIMEOUT <= timeout <= MAX_LLM_TIMEOUT:
         raise ConfigError(f"CUSTODY_LLM_TIMEOUT_SECONDS must be between {MIN_LLM_TIMEOUT} and {MAX_LLM_TIMEOUT}")
 
+    # Lower-cased and trimmed so the allowlist comparison in the LLM client is exact.
     hosts = tuple(
         h.strip().lower()
         for h in os.environ.get("CUSTODY_LLM_ALLOWED_HOSTS", "").split(",")

@@ -120,7 +120,11 @@
     "see the history",
     "show custody history",
     "history of the sample held by PERSON",
-    "custody history of sample held by PERSON"
+    "custody history of sample held by PERSON",
+    "history of SAMPLEID",
+    "history for SAMPLEID",
+    "show history of SAMPLEID",
+    "get the history of SAMPLEID"
   ],
   "approve_request": [
     "approve request REQNO",
