@@ -1,4 +1,4 @@
-"""Optional LLM fallback for low-confidence intent classification.
+"""LLM intent client used by the conversational intent modes.
 
 Design constraints (why this is safe to leave switched on):
 * Only the *masked* utterance is sent (``SAMPLEID``/``PERSON`` placeholders), so
@@ -7,7 +7,8 @@ Design constraints (why this is safe to leave switched on):
   is discarded. Entities always come from the local regex/gazetteer, never the LLM.
 * The endpoint host must be listed in CUSTODY_LLM_ALLOWED_HOSTS, HTTPS is
   required (except loopback), and redirects are not followed.
-* Any failure returns None and the dialogue falls back to a clarification question.
+* Any failure returns None; strict ``llm_only`` mode then asks for clarification and
+  does not silently delegate intent selection to the built-in classifier.
 """
 
 import json
@@ -33,16 +34,16 @@ INTENT_GUIDE = {
     "register_sample": "the user wants to ADD a newly collected sample to the system",
     "transfer_custody": "the user wants to hand over / move custody of a sample to another person",
     "get_status": "the user asks WHERE a sample is, WHO holds it now, or what its current status is",
-    "get_history": "the user wants to SEE or list the past custody events (handovers) of a sample; viewing only",
-    "approve_request": "a supervisor approves a pending transfer request",
-    "reject_request": "a supervisor rejects or declines a pending transfer request",
+    "get_history": "the user wants to SEE or list past custody events of a sample (history, chain, paper trail, who handled/touched it); viewing only",
+    "approve_request": "a supervisor approves a pending transfer request (e.g. request is approved, consent/fine by me/sign off)",
+    "reject_request": "a supervisor rejects/declines/denies/refuses a pending transfer request (e.g. should not go ahead)",
     "list_pending": "the user asks which transfer requests are waiting for approval",
     "list_samples": "the user wants an overview of ALL samples, or all samples held by one person; not one specific sample",
     "modify_history": "the user asks to EDIT, DELETE, UNDO, OVERWRITE or BACKDATE records; never for merely viewing them",
     "help": "the user asks what the assistant can do or how to use it",
     "greeting": "a greeting such as hello",
     "goodbye": "a farewell or thanks that ends the conversation",
-    "cancel": "the user abandons the current task (cancel, never mind, start over)",
+    "cancel": "the user abandons the current task (cancel, never mind, start over, drop this whole thing)",
     "out_of_scope": "anything unrelated to sample custody",
     "unclear": "gibberish, a stray word or file name, or too vague to tell what the user wants",
 }
