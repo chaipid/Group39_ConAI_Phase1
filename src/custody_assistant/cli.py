@@ -23,7 +23,7 @@ _QUIT_WORDS = {"quit", "exit"}
 
 
 def build_nlu(settings: Settings) -> NLU:
-    """Create the NLU, attaching the optional LLM fallback only if it is configured and allowed."""
+    """Create the NLU, attaching the configured language model for llm_only."""
     llm: Optional[LLMFallback] = None
     if settings.llm_enabled:
         try:
