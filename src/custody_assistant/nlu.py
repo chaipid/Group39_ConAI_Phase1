@@ -89,6 +89,8 @@ _APPROVE_REQUEST_RE = re.compile(
     r"fine\s+by\s+me|ok(?:ay)?\s+to\s+proceed)\b",
     re.I,
 )
+# "I do not approve request 1" must read as a rejection, never as an approval, so negated approvals are removed first.
+_NEGATED_APPROVE_RE = re.compile(r"\b(?:do\s+not|don't|did\s+not|didn't|not|never|cannot|can't)\s+(?:\w+\s+)?approv\w*", re.I)
 _REJECT_REQUEST_RE = re.compile(
     r"\b(?:reject|rejected|decline|declined|deny|denied|refuse|refused|"
     r"do\s+not\s+approve|don't\s+approve|should\s+not\s+go\s+ahead|not\s+go\s+ahead)\b",
@@ -108,6 +110,7 @@ _DELETION_QUESTION_RE = re.compile(
     re.I,
 )
 RULE_CONFIDENCE = 0.95
+LOCAL_HELP_WORDS = frozenset({"help", "?"})
 # "How do I register a sample?" is a question about the assistant, not a command to run.
 _HOW_TO_RE = re.compile(
     r"^\W*(?:please\s+|pls\s+)?(?:how\s+(?:do|can|could|should|would|to|does)\b|how\s+i\b|tell\s+me\s+how\b|explain\b|"
@@ -366,6 +369,10 @@ class NLU:
         self._mode = mode if (llm is not None or mode == "llm_only") else "builtin"
 
     @property
+    def has_model(self) -> bool:
+        return self._llm is not None
+
+    @property
     def mode(self) -> str:
         return self._mode
 
@@ -396,16 +403,17 @@ class NLU:
                       if t not in _PLACEHOLDERS and not self._classifier.knows_word(t))
         entities = dataclasses.replace(entities, code_like_terms=codes)
         polarity = detect_polarity(text)
-        if (_DESTRUCTIVE_COMMAND_RE.search(text) and _RECORD_NOUN_RE.search(text)) or _MODIFY_RECORD_RE.search(text):
+        if ((_DESTRUCTIVE_COMMAND_RE.search(text) and _RECORD_NOUN_RE.search(text))
+                or (_MODIFY_RECORD_RE.search(text) and not _DELETION_QUESTION_RE.search(text))):
             intent, confidence, source = "modify_history", RULE_CONFIDENCE, "rule"
             attempted = False  # a safety rule: neither the model nor the word counts get a vote
         elif (self._mode != "llm_only" and (_REQUEST_CONTEXT_RE.search(text) or entities.request_ids)
-              and _APPROVE_REQUEST_RE.search(text)):
-            intent, confidence, source = "approve_request", (LLM_CAUTIOUS_CONFIDENCE if self._mode == "llm_only" else RULE_CONFIDENCE), "rule"
+              and _APPROVE_REQUEST_RE.search(_NEGATED_APPROVE_RE.sub(" ", text))):
+            intent, confidence, source = "approve_request", RULE_CONFIDENCE, "rule"
             attempted = False
         elif (self._mode != "llm_only" and (_REQUEST_CONTEXT_RE.search(text) or entities.request_ids)
               and _REJECT_REQUEST_RE.search(text)):
-            intent, confidence, source = "reject_request", (LLM_CAUTIOUS_CONFIDENCE if self._mode == "llm_only" else RULE_CONFIDENCE), "rule"
+            intent, confidence, source = "reject_request", RULE_CONFIDENCE, "rule"
             attempted = False
         elif self._mode != "llm_only" and _HISTORY_VIEW_RE.search(text):
             intent, confidence, source = "get_history", RULE_CONFIDENCE, "rule"
@@ -427,8 +435,12 @@ class NLU:
             elif self._mode == "llm_only":
                 # Strict LLM mode never falls back to the classifier. The classifier
                 # remains in the repository for explicit alternative modes and comparison,
-                # but it does not decide this turn.
-                intent, confidence, source = UNCLEAR, LLM_UNCLEAR_CONFIDENCE, "llm"
+                # but it does not decide this turn. Only the literal word "help" is answered
+                # locally, so a user whose model is down can still learn how to fix that.
+                if text.strip().lower() in LOCAL_HELP_WORDS:
+                    intent, confidence, source = "help", RULE_CONFIDENCE, "rule"
+                else:
+                    intent, confidence, source = UNCLEAR, LLM_UNCLEAR_CONFIDENCE, "llm"
 
         if (source != "rule" and intent in TASK_INTENTS and confidence >= LLM_TRIGGER_CONFIDENCE
                 and len(text.split()) <= VAGUE_MAX_WORDS and not has_any_entity(entities)
