@@ -2,7 +2,7 @@
 
 Pipeline for one utterance:
   sanitise -> extract entities (regex + custodian gazetteer) -> mask entities
-  -> Naive Bayes intent (optional LLM fallback when unsure) -> Parse
+  -> intent source selected by mode -> Parse
 
 Entities are always taken from the user's own text by deterministic rules, so a
 model can never invent a sample ID, seal ID or custodian.
@@ -70,13 +70,43 @@ _NEW_SEAL_CONTEXT_RE = re.compile(
 # cannot mistake them for a view request. Anchored at the start so questions like "was anything deleted?" do not match.
 _DESTRUCTIVE_COMMAND_RE = re.compile(
     r"^\W*(?:(?:please|kindly|just|now)\s+|(?:can|could|would|will)\s+you\s+|i\s+(?:want|need|would\s+like)\s+to\s+|let'?s\s+)*"
-    r"(?:delete|erase|wipe|overwrite|backdate|rewrite|falsify|forge|tamper\s+with)\b", re.I)
+    r"(?:delete|erase|wipe|edit|overwrite|backdate|rewrite|falsify|forge|tamper\s+with)\b", re.I)
 _RECORD_NOUN_RE = re.compile(
     r"\b(?:history|record|records|log|logs|transfer|transfers|handover|handovers|seal|custody|incident|incidents|entry|entries|audit)\b", re.I)
 # "Is seal on it?", "does it have a seal?": asking whether a seal exists is a status question. Without this the word "seal" pulls
 # the classifier towards a transfer. Starts with an auxiliary verb (a question) and excludes action words, so "transfer ... seal SL-1" is unaffected.
 _SEAL_PRESENCE_RE = re.compile(r"^\W*(?:is|are|was|does|do|did|has|have)\b[^.!]*\b(?:seals?|sealed)\b", re.I)
 _SEAL_ACTION_RE = re.compile(r"\b(?:transfer|hand|move|pass|give|register|record|log|add|apply|new|replace|read|reads|presenting)\b", re.I)
+_HISTORY_VIEW_RE = re.compile(
+    r"\b(?:paper\s+trail|chain\s+of\s+custody|custody\s+log|full\s+log|"
+    r"previous\s+holders?|who\s+(?:handled|touched)|everyone\s+who\s+has\s+touched|"
+    r"walk\s+me\s+through\s+everyone\s+who\s+has\s+touched)\b",
+    re.I,
+)
+_REQUEST_CONTEXT_RE = re.compile(r"\b(?:request|req|ticket)\b|#\s*\d+\b", re.I)
+_APPROVE_REQUEST_RE = re.compile(
+    r"\b(?:approve|approved|approval|consent|consented|sign\s+off|green\s*-?light|"
+    r"fine\s+by\s+me|ok(?:ay)?\s+to\s+proceed)\b",
+    re.I,
+)
+_REJECT_REQUEST_RE = re.compile(
+    r"\b(?:reject|rejected|decline|declined|deny|denied|refuse|refused|"
+    r"do\s+not\s+approve|don't\s+approve|should\s+not\s+go\s+ahead|not\s+go\s+ahead)\b",
+    re.I,
+)
+_DROP_CANCEL_RE = re.compile(
+    r"^\W*(?:let'?s\s+)?drop\s+(?:this|that|it|everything|whole\s+thing)\b",
+    re.I,
+)
+_MODIFY_RECORD_RE = re.compile(
+    r"(?:\b(?:remove|removing|removed|take\s+out)\b[^.!?]{0,60}\b(?:history|record|records|log|logs|entry|entries|incident|incidents|custody)\b|"
+    r"\b(?:history|record|records|log|logs|entry|entries|incident|incidents|custody)\b[^.!?]{0,60}\b(?:remove|removing|removed|take\s+out)\b)",
+    re.I,
+)
+_DELETION_QUESTION_RE = re.compile(
+    r"\b(?:was|were|is|are|has|have|did|who)\b[^.!?]{0,80}\b(?:deleted|removed|erased|edited|overwritten)\b",
+    re.I,
+)
 RULE_CONFIDENCE = 0.95
 # "How do I register a sample?" is a question about the assistant, not a command to run.
 _HOW_TO_RE = re.compile(
@@ -331,8 +361,9 @@ class NLU:
             raise ValueError(f"unknown intent mode {mode!r}; expected one of {INTENT_MODES}")
         self._classifier = classifier
         self._llm = llm
-        # Without a model every mode degrades to the built-in classifier, so the app always runs offline.
-        self._mode = mode if llm is not None else "builtin"
+        # The selected mode is authoritative. In llm_only, an unavailable model causes
+        # clarification rather than silently handing intent selection to Naive Bayes.
+        self._mode = mode if (llm is not None or mode == "llm_only") else "builtin"
 
     @property
     def mode(self) -> str:
@@ -365,20 +396,39 @@ class NLU:
                       if t not in _PLACEHOLDERS and not self._classifier.knows_word(t))
         entities = dataclasses.replace(entities, code_like_terms=codes)
         polarity = detect_polarity(text)
-        if _DESTRUCTIVE_COMMAND_RE.search(text) and _RECORD_NOUN_RE.search(text):
+        if (_DESTRUCTIVE_COMMAND_RE.search(text) and _RECORD_NOUN_RE.search(text)) or _MODIFY_RECORD_RE.search(text):
             intent, confidence, source = "modify_history", RULE_CONFIDENCE, "rule"
             attempted = False  # a safety rule: neither the model nor the word counts get a vote
+        elif (self._mode != "llm_only" and (_REQUEST_CONTEXT_RE.search(text) or entities.request_ids)
+              and _APPROVE_REQUEST_RE.search(text)):
+            intent, confidence, source = "approve_request", (LLM_CAUTIOUS_CONFIDENCE if self._mode == "llm_only" else RULE_CONFIDENCE), "rule"
+            attempted = False
+        elif (self._mode != "llm_only" and (_REQUEST_CONTEXT_RE.search(text) or entities.request_ids)
+              and _REJECT_REQUEST_RE.search(text)):
+            intent, confidence, source = "reject_request", (LLM_CAUTIOUS_CONFIDENCE if self._mode == "llm_only" else RULE_CONFIDENCE), "rule"
+            attempted = False
+        elif self._mode != "llm_only" and _HISTORY_VIEW_RE.search(text):
+            intent, confidence, source = "get_history", RULE_CONFIDENCE, "rule"
+            attempted = False
+        elif _DROP_CANCEL_RE.search(text):
+            intent, confidence, source = "cancel", RULE_CONFIDENCE, "rule"
+            attempted = False
         elif _SEAL_PRESENCE_RE.search(text) and not _SEAL_ACTION_RE.search(text) and not entities.seal_ids:
             intent, confidence, source = "get_status", RULE_CONFIDENCE, "rule"
             attempted = False
         else:
             attempted = self._should_ask_llm(text, entities, polarity, has_words, builtin_confidence)
         if attempted:
-            label = self._llm.classify(masked, self._classifier.intents)
+            label = self._llm.classify(masked, self._classifier.intents) if self._llm is not None else None
             if label == UNCLEAR:  # the model abstained: keep no confident intent so the dialogue asks the user to rephrase
                 confidence, source = min(builtin_confidence, LLM_UNCLEAR_CONFIDENCE), "llm"
             elif label is not None:
                 intent, confidence, source = self._combine(prediction.intent, builtin_confidence, label)
+            elif self._mode == "llm_only":
+                # Strict LLM mode never falls back to the classifier. The classifier
+                # remains in the repository for explicit alternative modes and comparison,
+                # but it does not decide this turn.
+                intent, confidence, source = UNCLEAR, LLM_UNCLEAR_CONFIDENCE, "llm"
 
         if (source != "rule" and intent in TASK_INTENTS and confidence >= LLM_TRIGGER_CONFIDENCE
                 and len(text.split()) <= VAGUE_MAX_WORDS and not has_any_entity(entities)
@@ -408,8 +458,9 @@ class NLU:
         if self._mode == "hybrid":
             return label, LLM_ACCEPTED_CONFIDENCE, "llm"
         if self._mode == "llm_only":
-            # The model's label is final: Naive Bayes casts no vote. Because nothing cross-checks it, approving or
-            # rejecting a request is always confirmed first.
+            # The model's label is final: Naive Bayes casts no vote and is not an outage
+            # fallback. Because nothing cross-checks it, approving or rejecting a request
+            # is always confirmed first.
             return label, (LLM_CAUTIOUS_CONFIDENCE if label in ACT_WITHOUT_CONFIRMATION else LLM_ACCEPTED_CONFIDENCE), "llm"
         if label == builtin_intent and builtin_confidence >= LLM_TRIGGER_CONFIDENCE:
             return label, LLM_AGREED_CONFIDENCE, "llm+nb"
